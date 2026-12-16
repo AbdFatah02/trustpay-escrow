@@ -6,15 +6,7 @@ import { ReputationStats, ReputationTier } from '@/types';
 import { deriveDeterministicReputation } from '@/lib/api';
 import { ReputationScorecard, ReputationTierBadge } from './ReputationScorecard';
 import { CryptoId } from '@/components/ui/CryptoId';
-import { AddressBadge } from './AddressBadge';
-import { PortfolioLinkPreview } from './PortfolioLinkPreview';
-import { ZkAttestationBadge } from './ZkAttestationBadge';
-import { EmbeddedDemoSandbox } from './EmbeddedDemoSandbox';
-import { ProposalExpirationBadge, formatTimeRemaining } from './ProposalExpirationBadge';
-import { TruncatedText } from './TruncatedText';
-import { announcePolite } from '@/components/a11y/LiveAnnouncer';
-import { CounterOfferSummary } from '@/components/ProposalCounterOfferModal';
-import type { CounterOffer } from '@/lib/counter-offer';
+import { StarButton } from '@/components/StarredFreelancersList';
 
 export interface ApplicantCardData {
   id: string;
