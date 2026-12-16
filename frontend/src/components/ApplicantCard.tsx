@@ -1,7 +1,10 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { toast } from 'sonner';
+import { ReputationStats, ReputationTier } from '@/types';
+import { deriveDeterministicReputation } from '@/lib/api';
+import { ReputationScorecard, ReputationTierBadge } from './ReputationScorecard';
 import { CryptoId } from '@/components/ui/CryptoId';
 import { StarButton } from '@/components/StarredFreelancersList';
 
@@ -23,6 +26,9 @@ export interface ApplicantCardData {
   zk_attestation?: unknown;
   counter_offer?: CounterOffer | null;
   negotiation_status?: 'none' | 'countered' | 'accepted' | 'declined';
+  reputation?: ReputationStats;
+  reputation_tier?: ReputationTier;
+  reputationTier?: ReputationTier;
 }
 
 export interface ApplicantCardProps {
@@ -76,6 +82,16 @@ export function ApplicantCard({
   const demoUrl = applicant.demo_url || applicant.demoUrl;
   const currentStatus = applicant.status || (applicant.granted ? 'accepted' : 'pending');
   const prevStatusRef = useRef(currentStatus);
+
+  const reputationData: ReputationStats = useMemo(() => {
+    if (applicant.reputation) return applicant.reputation;
+    const tier = applicant.reputation_tier || applicant.reputationTier;
+    const base = deriveDeterministicReputation(walletAddr);
+    if (tier) {
+      return { ...base, tier };
+    }
+    return base;
+  }, [applicant.reputation, applicant.reputation_tier, applicant.reputationTier, walletAddr]);
 
   const isExpired = applicant.expires_at ? formatTimeRemaining(new Date(applicant.expires_at)).isExpired : false;
 
@@ -145,23 +161,27 @@ export function ApplicantCard({
           <span className="text-[10px] font-bold uppercase tracking-wider text-[#71717a] block">
             Freelancer Stellar Address
           </span>
-          <div className="flex items-center space-x-2">
-            <CryptoId
-              value={walletAddr}
-              className="sm:text-sm text-white bg-[#232326] px-3 py-1 rounded-xl border border-[#333338] select-all break-all"
-            />
-            <button
-              onClick={handleCopyWallet}
-              className="text-[#a1a1aa] hover:text-white transition-colors p-1 text-xs"
-              title="Copy Wallet Address"
-            >
-              {copied ? '✓' : '📋'}
-            </button>
-            <StarButton
-              address={walletAddr}
-              name={applicant.name}
-              portfolioUrl={portfolioUrl}
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-xs sm:text-sm text-white bg-[#232326] px-3 py-1 rounded-xl border border-[#333338] select-all break-all">
+              {walletAddr}
+            </span>
+            <AddressBadge address={walletAddr} showExplorerLink={true} />
+            <ReputationTierBadge tier={reputationData.tier} size="sm" />
+            {onToggleStar && (
+              <button
+                type="button"
+                onClick={() => onToggleStar(applicant)}
+                aria-pressed={isStarred}
+                aria-label={isStarred ? 'Remove from saved contractors' : 'Save contractor'}
+                title={isStarred ? 'Remove from saved contractors' : 'Save contractor'}
+                className={`p-1 text-base transition-colors ${
+                  isStarred ? 'text-amber-400 hover:text-amber-300' : 'text-[#71717a] hover:text-amber-300'
+                }`}
+                data-testid="applicant-star-toggle"
+              >
+                {isStarred ? '★' : '☆'}
+              </button>
+            )}
           </div>
           {Boolean(applicant.zk_attestation) && (
             <div className="pt-1">
@@ -200,6 +220,13 @@ export function ApplicantCard({
           )}
         </div>
       </div>
+
+      {/* Historical Trust & Reputation Profile Scorecard */}
+      <ReputationScorecard
+        address={walletAddr}
+        stats={reputationData}
+        variant="compact"
+      />
 
       {/* Cover Note Section */}
       <div className="space-y-1.5">

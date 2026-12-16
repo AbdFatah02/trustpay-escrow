@@ -58,7 +58,6 @@ import {
   SorobanResourceFootprint,
 } from '@/lib/soroban';
 import { triggerCelebrationConfetti } from '@/lib/confetti';
-import { nativeToScVal, xdr, Address } from '@stellar/stellar-sdk';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import {
   MultisigApprovalModal,
@@ -76,8 +75,6 @@ import { MilestoneCertificateButton } from '@/components/MilestoneCertificateBut
 import { TooltipHelper } from '@/components/TooltipHelper';
 import { Address, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { SorobanResourceInspectorModal } from '@/components/SorobanResourceInspectorModal';
-
-export type ClientDashboardTab = 'projects' | 'create' | 'applicants' | 'saved';
 
 export interface ClientDashboardProps {
   defaultTab?: ClientDashboardTab;
@@ -338,6 +335,11 @@ export function ClientDashboard({ defaultTab = 'projects' }: ClientDashboardProp
     ((fp: SorobanResourceFootprint | null) => void) | null
   >(null);
 
+  /**
+   * Opens the Soroban Resource Inspector modal and waits for the user to
+   * proceed or cancel. Returns the footprint when the user clicks "Proceed
+   * to Signing", or null if they close the modal.
+   */
   const runPreflightInspection = (tx: {
     contractAddress: string;
     functionName: string;
