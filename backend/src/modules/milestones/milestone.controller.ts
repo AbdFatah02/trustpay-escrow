@@ -145,10 +145,7 @@ export const createMilestone = async (req: AuthenticatedRequest, res: Response):
       status: 'pending'
     }));
 
-    const { data, error } = await supabase
-      .from('milestones')
-      .insert(milestonesToInsert)
-      .select();
+    const { data, error } = await milestoneRepository.createMany(milestonesToInsert);
 
     if (error) {
       return sendServerError(res, 'Failed to create milestones', error, error);
