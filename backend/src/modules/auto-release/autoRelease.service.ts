@@ -1,22 +1,6 @@
 import { randomUUID } from 'crypto';
 import { logger } from '../../shared/utils/logger.js';
-import { createNotification } from '../notifications/notification.service.js';
-import { milestoneRepository } from '../../shared/repositories/index.js';
-import {
-  distributedLock,
-  DistributedLockManager,
-  type LockLease,
-} from '../../shared/utils/distributedLock.js';
-
-export const AUTO_RELEASE_LOCK_KEY = 'trustpay:lock:auto-release';
-const DEFAULT_LOCK_TTL_MS = 10 * 60 * 1000;
-
-export interface AutoReleaseLockOptions {
-  lockManager?: DistributedLockManager;
-  lockKey?: string;
-  lockTtlMs?: number;
-  ownerToken?: string;
-}
+import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
 
 export const checkAndProcessTimelockReminders = async (
   options?: AutoReleaseLockOptions
@@ -89,7 +73,7 @@ export const checkAndProcessTimelockReminders = async (
           type: 'milestone_submitted',
           title,
           message,
-          link: `/projects?id=${milestone.project_id}`,
+          link: buildProjectLink(milestone.project_id),
         });
 
         await milestoneRepository.updateLastReminderDay(milestone.id, targetReminderDay);
@@ -164,7 +148,7 @@ export const checkAndProcessAutoReleases = async (
             type: 'milestone_approved',
             title: 'Milestone Auto-Released! ⏳💰',
             message: `The 7-day review timelock for milestone '${milestone.title}' on '${projectTitle}' has expired. Escrow funds can now be released directly on-chain!`,
-            link: `/projects?id=${milestone.project_id}`,
+            link: buildProjectLink(milestone.project_id),
           });
         }
 
@@ -176,7 +160,7 @@ export const checkAndProcessAutoReleases = async (
             type: 'milestone_approved',
             title: 'Milestone Timelock Expired',
             message: `Milestone '${milestone.title}' for project '${projectTitle}' was auto-released after the 7-day review period expired.`,
-            link: `/projects?id=${milestone.project_id}`,
+            link: buildProjectLink(milestone.project_id),
           });
         }
       } catch (itemErr) {

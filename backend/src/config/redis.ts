@@ -69,15 +69,6 @@ end
 return {0, current}
 `;
 
-// Atomically gets and deletes a key (single-use ticket redemption compatible with all Redis versions).
-const GET_AND_DELETE_SCRIPT = `
-local val = redis.call('GET', KEYS[1])
-if val then
-  redis.call('DEL', KEYS[1])
-end
-return val
-`;
-
 export const redisCache = {
   isReady(): boolean {
     return isConnected && client !== null && client.status === 'ready';
@@ -231,6 +222,35 @@ export const redisCache = {
     } catch (err: any) {
       logger.warn(`[Redis:Sub] Failed to create subscriber client: ${err.message}`);
       return null;
+    }
+  },
+
+  /**
+   * Atomically moves `key` to `toValue` if its current value is one of `fromValues`, keeping the
+   * remaining TTL. Runs as a single Lua script so concurrent callers cannot both succeed.
+   *
+   * Returns `{ swapped, previous }` (previous is null when the key does not exist), or `undefined`
+   * when Redis is unavailable so callers can fall back to another store.
+   */
+  async compareAndSwap(
+    key: string,
+    fromValues: string[],
+    toValue: string
+  ): Promise<{ swapped: boolean; previous: string | null } | undefined> {
+    if (!this.isReady() || !client) return undefined;
+    try {
+      const result = (await client.eval(
+        COMPARE_AND_SWAP_SCRIPT,
+        1,
+        key,
+        toValue,
+        ...fromValues
+      )) as [number, string];
+      const [swapped, previous] = result;
+      return { swapped: swapped === 1, previous: previous === '' ? null : previous };
+    } catch (err: any) {
+      logger.warn(`[Redis] compareAndSwap error for key ${key}: ${err.message}`);
+      return undefined;
     }
   },
 

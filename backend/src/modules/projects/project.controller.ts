@@ -1,34 +1,130 @@
 import { Request, Response } from 'express';
 import { logger } from '../../shared/utils/logger.js';
-import {
-  normalizeStellarAddress,
-  projectSchema,
-  ProjectStatus,
-  updateProjectSchema,
-} from '../../shared/utils/validators.js';
+import { sendServerError } from '../../shared/utils/errors.js';
+import { projectSchema } from '../../shared/utils/validators.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
-import {
-  auditDenied,
-  getProjectParticipants,
-  getProjectRoles,
-  isPlatformArbiter,
-  ProjectRole,
-  sameAddress,
-} from '../../shared/utils/projectAccess.js';
-import { projectRepository, userRepository } from '../../shared/repositories/index.js';
+
+const getUserByAddress = async (address?: string) => {
+  if (!address) return null;
+  const { data } = await supabase
+    .from('users')
+    .select('id, stellar_address')
+    .eq('stellar_address', address)
+    .maybeSingle();
+  return data || null;
+};
 
 export const getProjects = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
   try {
     const page = Math.max(1, parseInt(req.query.page as string) || 1);
     const limit = Math.max(1, Math.min(100, parseInt(req.query.limit as string) || 6));
-    const clientAddress = req.query.client_address as string | undefined;
-    const authUser = await userRepository.findByAddress(req.user?.stellar_address);
+    const offset = (page - 1) * limit;
+    const clientAddress = req.query.client_address as string;
+    const authUser = await getUserByAddress(req.user?.stellar_address);
 
-    const { projects, totalProjects } = await projectRepository.listProjects({
-      page,
-      limit,
-      clientAddress,
-      authUserId: authUser?.id ?? null,
+    let query = supabase
+      .from('projects')
+      .select('*, client:client_id(stellar_address), freelancer:freelancer_id(stellar_address)', { count: 'exact' });
+
+    if (authUser?.id) {
+      query = query.or(
+        `visibility.is.null,visibility.neq.private,client_id.eq.${authUser.id},freelancer_id.eq.${authUser.id},arbiter_id.eq.${authUser.id}`
+      );
+    } else {
+      query = query.or('visibility.is.null,visibility.neq.private');
+    }
+
+    if (clientAddress) {
+      const { data: user } = await supabase
+        .from('users')
+        .select('id')
+        .eq('stellar_address', clientAddress)
+        .single();
+
+      if (user && user.id) {
+        query = query.eq('client_id', user.id);
+      } else {
+        return res.json({
+          projects: [],
+          pagination: {
+            page,
+            limit,
+            totalProjects: 0,
+            totalPages: 1,
+            hasNextPage: false,
+            hasPrevPage: false,
+          },
+        });
+      }
+    }
+
+    const { data: projects, count, error: pError } = await query
+      .order('created_at', { ascending: false })
+      .range(offset, offset + limit - 1);
+
+    if (pError) {
+      logger.error('Error fetching projects from Supabase:', pError);
+      return res.status(500).json({ error: 'Failed to fetch projects' });
+    }
+
+    const projectIds = (projects || []).map((p) => p.id);
+
+    let milestonesList: any[] = [];
+    let filesList: any[] = [];
+    let proposalsList: any[] = [];
+
+    if (projectIds.length > 0) {
+      const { data: milestones } = await supabase
+        .from('milestones')
+        .select('*')
+        .in('project_id', projectIds);
+      milestonesList = milestones || [];
+
+      const { data: projectFiles } = await supabase
+        .from('project_files')
+        .select('*')
+        .in('project_id', projectIds);
+      filesList = projectFiles || [];
+
+      const { data: proposals } = await supabase
+        .from('proposals')
+        .select('*')
+        .in('project_id', projectIds)
+        .order('created_at', { ascending: false });
+      proposalsList = proposals || [];
+    }
+
+    const enrichedProjects = (projects || []).map((proj) => {
+      const projMilestones = milestonesList.filter((m) => m.project_id === proj.id);
+      const projFiles = filesList.filter((f) => f.project_id === proj.id);
+      const projProposals = proposalsList.filter((p) => p.project_id === proj.id);
+
+      const applicantsMapped = projProposals.map((p) => ({
+        id: p.id,
+        project_id: p.project_id,
+        stellar_address: p.freelancer_address,
+        freelancer_address: p.freelancer_address,
+        name: `${p.freelancer_address.substring(0, 6)}...${p.freelancer_address.substring(p.freelancer_address.length - 4)}`,
+        pitch: p.cover_note,
+        cover_note: p.cover_note,
+        portfolio_url: p.portfolio_url,
+        status: p.status,
+        created_at: p.created_at,
+        granted: p.status === 'accepted',
+        counter_offer: p.counter_offer || null,
+        negotiation_status: p.negotiation_status || 'none',
+      }));
+
+      return {
+        ...proj,
+        client_address: proj.client?.stellar_address || null,
+        freelancer_address: proj.freelancer?.stellar_address || null,
+        milestones: projMilestones,
+        files: projFiles,
+        attachments: projFiles.map((f) => f.file_url || f.file_name),
+        proposals: projProposals,
+        applicants: applicantsMapped,
+      };
     });
 
     const totalPages = Math.ceil(totalProjects / limit) || 1;
@@ -49,6 +145,41 @@ export const getProjects = async (req: AuthenticatedRequest, res: Response): Pro
     return res.status(500).json({ error: 'Failed to fetch projects' });
   }
 };
+
+/**
+ * Atomically resolves the `users.id` for a normalized Stellar address (#342).
+ *
+ * Uses `INSERT ... ON CONFLICT (stellar_address) DO NOTHING` so concurrent
+ * requests cannot race into a unique-constraint failure and an existing user's
+ * role is never overwritten, then reads the row back by its exact address.
+ * Returns null on any failure — callers must not fall back to another user.
+ */
+async function upsertUserIdByAddress(
+  stellarAddress: string,
+  role: 'client' | 'freelancer'
+): Promise<string | null> {
+  const { error: upsertError } = await supabase
+    .from('users')
+    .upsert([{ stellar_address: stellarAddress, role }], {
+      onConflict: 'stellar_address',
+      ignoreDuplicates: true,
+    });
+  if (upsertError) {
+    logger.error(`Failed to upsert ${role} user record`, { error: upsertError });
+    return null;
+  }
+
+  const { data: user, error: selectError } = await supabase
+    .from('users')
+    .select('id')
+    .eq('stellar_address', stellarAddress)
+    .maybeSingle();
+  if (selectError || !user?.id) {
+    logger.error(`Failed to read back ${role} user record`, { error: selectError });
+    return null;
+  }
+  return user.id;
+}
 
 export const createProject = async (req: Request, res: Response): Promise<any> => {
   try {
@@ -108,18 +239,19 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     if (freelancer_address && sameAddress(freelancer_address, clientAddress)) {
       return res.status(400).json({ error: 'client_address and freelancer_address must be different wallets' });
     }
+    const clientAddress = sessionAddress;
 
     // Resolve users atomically. There is deliberately no fallback: if a row
     // cannot be resolved the request fails instead of assigning the project
     // to an unrelated user (#342).
-    const userId = await userRepository.upsertIdByAddress(clientAddress, 'client');
+    const userId = await upsertUserIdByAddress(clientAddress, 'client');
     if (!userId) {
       return res.status(500).json({ error: 'Failed to resolve client user record' });
     }
 
     let freelancerUserId: string | null = null;
     if (freelancer_address) {
-      freelancerUserId = await userRepository.upsertIdByAddress(freelancer_address, 'freelancer');
+      freelancerUserId = await upsertUserIdByAddress(freelancer_address, 'freelancer');
       if (!freelancerUserId) {
         return res.status(500).json({ error: 'Failed to resolve freelancer user record' });
       }
@@ -146,48 +278,91 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     if (blend_pool_address) projectPayload.blend_pool_address = blend_pool_address;
     if (retainer_config) projectPayload.retainer_config = retainer_config;
 
-    const milestonesInput = Array.isArray(req.body.milestones)
-      ? req.body.milestones.map((m: any, idx: number) => ({
-          milestone_index: m.milestone_index ?? idx,
-          title: m.title,
-          description: m.description || '',
-          amount: Number(m.amount) || 0,
-          start_date: m.start_date || null,
-          depends_on: Array.isArray(m.depends_on) ? m.depends_on : [],
-          due_date: m.due_date || deadline || null,
-          deliverable_type: m.deliverable_type || 'Deliverable',
-          revision_limit: Number(m.revision_limit) || 0,
-          status: 'pending',
-        }))
-      : [];
+    let newProject: any = null;
+    let { data: insertedProject, error } = await supabase
+      .from('projects')
+      .insert([projectPayload])
+      .select()
+      .single();
 
-    const filesInput = Array.isArray(req.body.attachments)
-      ? req.body.attachments.map((fileItem: any) => {
-          const isObj = typeof fileItem === 'object' && fileItem !== null;
-          const fileName = isObj ? fileItem.name || fileItem.file_name : String(fileItem);
-          const fileUrl = isObj ? fileItem.url || fileItem.file_url : String(fileItem);
-          const fileType = isObj
-            ? fileItem.type || fileItem.file_type
-            : fileName.match(/\.(jpg|jpeg|png|gif|webp|svg)$/i)
-              ? 'image'
-              : 'file';
-          const fileSize = isObj && fileItem.size ? Number(fileItem.size) : null;
-          return {
-            file_name: fileName,
-            file_url: fileUrl,
-            file_type: fileType,
-            file_size: fileSize,
-            uploaded_by: userId,
-          };
-        })
-      : [];
+    if (error && (error.message?.includes('schema cache') || error.message?.includes('column') || error.details?.includes('column'))) {
+      logger.warn('Supabase DB missing optional columns, falling back to basic project insert:', error.message);
+      delete projectPayload.yield_enabled;
+      delete projectPayload.estimated_yield;
+      delete projectPayload.blend_pool_address;
+      delete projectPayload.token;
+      delete projectPayload.token_address;
+      delete projectPayload.contract_id;
+      delete projectPayload.project_id_onchain;
+      delete projectPayload.retainer_config;
 
-    const { project: newProject, milestones: createdMilestones, files: createdFiles } =
-      await projectRepository.createWithRelations({
-        projectPayload,
-        milestones: milestonesInput,
-        files: filesInput,
+      const fallbackResult = await supabase
+        .from('projects')
+        .insert([projectPayload])
+        .select()
+        .single();
+
+      insertedProject = fallbackResult.data;
+      error = fallbackResult.error;
+    }
+
+    newProject = insertedProject;
+
+    if (error || !newProject) {
+      return sendServerError(res, 'Failed to create project', error, error);
+    }
+
+    const milestones = req.body.milestones;
+    if (Array.isArray(milestones) && milestones.length > 0 && newProject) {
+      const milestonesToInsert = milestones.map((m: any, idx: number) => ({
+        project_id: newProject.id,
+        milestone_index: m.milestone_index ?? idx,
+        title: m.title,
+        description: m.description || '',
+        amount: Number(m.amount) || 0,
+        start_date: m.start_date || null,
+        depends_on: Array.isArray(m.depends_on) ? m.depends_on : [],
+        due_date: m.due_date || deadline || null,
+        deliverable_type: m.deliverable_type || 'Deliverable',
+        revision_limit: Number(m.revision_limit) || 0,
+        status: 'pending'
+      }));
+
+      await supabase.from('milestones').insert(milestonesToInsert);
+    }
+
+    const attachments = req.body.attachments;
+    if (Array.isArray(attachments) && attachments.length > 0 && newProject) {
+      const filesToInsert = attachments.map((fileItem: any) => {
+        const isObj = typeof fileItem === 'object' && fileItem !== null;
+        const fileName = isObj ? fileItem.name || fileItem.file_name : String(fileItem);
+        const fileUrl = isObj ? fileItem.url || fileItem.file_url : String(fileItem);
+        const fileType = isObj ? fileItem.type || fileItem.file_type : (fileName.match(/\.(jpg|jpeg|png|gif|webp|svg)$/i) ? 'image' : 'file');
+        const fileSize = isObj && fileItem.size ? Number(fileItem.size) : null;
+        return {
+          project_id: newProject.id,
+          file_name: fileName,
+          file_url: fileUrl,
+          file_type: fileType,
+          file_size: fileSize,
+          uploaded_by: userId
+        };
       });
+      const { error: filesError } = await supabase.from('project_files').insert(filesToInsert);
+      if (filesError) {
+        return sendServerError(res, 'Failed to attach project files', filesError, filesError);
+      }
+    }
+
+    const { data: createdMilestones } = await supabase
+      .from('milestones')
+      .select('*')
+      .eq('project_id', newProject.id);
+
+    const { data: createdFiles } = await supabase
+      .from('project_files')
+      .select('*')
+      .eq('project_id', newProject.id);
 
     return res.status(201).json({
       message: 'Project created successfully',
@@ -201,11 +376,7 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       },
     });
   } catch (err: any) {
-    logger.error('Unexpected error creating project:', err);
-    return res.status(500).json({
-      error: err.message || 'Failed to create project',
-      details: err.details || err.stack || err,
-    });
+    return sendServerError(res, 'Failed to create project', err);
   }
 };
 
@@ -220,13 +391,38 @@ export const getProjectById = async (req: AuthenticatedRequest, res: Response): 
     }
 
     if (project.visibility === 'private') {
-      const authUser = await userRepository.findByAddress(req.user?.stellar_address);
-      const isParticipant =
-        !!authUser?.id && [project.client_id, project.freelancer_id, project.arbiter_id].includes(authUser.id);
+      const authUser = await getUserByAddress(req.user?.stellar_address);
+      const isParticipant = !!authUser?.id && [project.client_id, project.freelancer_id, project.arbiter_id].includes(authUser.id);
       if (!isParticipant) {
         // Hide existence for unauthorized callers and prevent cache poisoning.
         res.setHeader('Cache-Control', 'private, no-store');
         return res.status(404).json({ error: 'Project not found' });
+      }
+      // Authorized private response must not be shared.
+      res.setHeader('Cache-Control', 'private, no-store');
+    }
+
+    const { data: milestones } = await supabase
+      .from('milestones')
+      .select('*')
+      .eq('project_id', id);
+
+    const { data: projectFiles } = await supabase
+      .from('project_files')
+      .select('*')
+      .eq('project_id', id);
+
+    const userIds = [project.client_id, project.freelancer_id, project.arbiter_id].filter(Boolean);
+    let usersMap: Record<string, string> = {};
+    if (userIds.length > 0) {
+      const { data: users } = await supabase
+        .from('users')
+        .select('id, stellar_address')
+        .in('id', userIds);
+      if (users) {
+        for (const u of users) {
+          usersMap[u.id] = u.stellar_address;
+        }
       }
       // Authorized private response must not be shared.
       res.setHeader('Cache-Control', 'private, no-store');
@@ -281,6 +477,24 @@ function canSetProjectStatus(
   }
 }
 
+async function resolveUserId(stellarAddress: string, role: 'freelancer' | 'arbiter'): Promise<string | null> {
+  const { data: user } = await supabase
+    .from('users')
+    .select('id')
+    .eq('stellar_address', stellarAddress)
+    .maybeSingle();
+
+  if (user?.id) return user.id;
+  if (role === 'arbiter') return null; // arbiters must already be registered
+
+  const { data: newUser } = await supabase
+    .from('users')
+    .insert([{ stellar_address: stellarAddress, role }])
+    .select('id')
+    .single();
+  return newUser?.id || null;
+}
+
 /**
  * PATCH /api/projects/:id
  * Enforces participant RBAC, write-once on-chain bindings, and the project status state machine (#341).
@@ -321,14 +535,7 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
     const isClient = roles.includes('client');
 
     const deny = (reason: string) => {
-      auditDenied({
-        action: 'project.update',
-        actor,
-        resource: 'project',
-        resourceId: id,
-        reason,
-        details: { body: validation.data, roles },
-      });
+      auditDenied({ action: 'project.update', actor, resource: 'project', resourceId: id, reason, details: { body: validation.data, roles } });
       return res.status(403).json({ error: `Forbidden: ${reason}` });
     };
 
@@ -385,11 +592,9 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
           ? PRE_ESCROW_STATUSES.includes(currentStatus)
           : BINDABLE_STATUSES.includes(currentStatus);
         if (!allowed) {
-          return res.status(409).json({
-            error: `freelancer cannot be ${reassigning ? 'reassigned' : 'assigned'} while project is '${currentStatus}'`,
-          });
+          return res.status(409).json({ error: `freelancer cannot be ${reassigning ? 'reassigned' : 'assigned'} while project is '${currentStatus}'` });
         }
-        const freelancerId = await userRepository.resolveIdForRole(freelancer_address, 'freelancer');
+        const freelancerId = await resolveUserId(freelancer_address, 'freelancer');
         if (!freelancerId) {
           return res.status(500).json({ error: 'Failed to resolve freelancer user' });
         }
@@ -408,7 +613,7 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
         if (!PRE_ESCROW_STATUSES.includes(currentStatus)) {
           return res.status(409).json({ error: `arbiter cannot be changed while project is '${currentStatus}'` });
         }
-        const arbiterId = await userRepository.resolveIdForRole(arbiter_address, 'arbiter');
+        const arbiterId = await resolveUserId(arbiter_address, 'arbiter');
         if (!arbiterId) {
           return res.status(400).json({ error: 'Arbiter address is not a registered user' });
         }
@@ -437,11 +642,9 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
     }
 
     // Guard against concurrent writers: only apply if the row is still in the status we validated against.
-    const { data: updated, error } = await projectRepository.updateConditional(
-      id,
-      project.status,
-      updatePayload
-    );
+    let query = supabase.from('projects').update(updatePayload).eq('id', id);
+    query = project.status ? query.eq('status', project.status) : query.is('status', null);
+    const { data: updated, error } = await query.select('*').maybeSingle();
 
     if (error) {
       logger.error(`Error updating project ${id}:`, error);
@@ -451,9 +654,7 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
       return res.status(409).json({ error: 'Project was modified concurrently; reload and retry' });
     }
 
-    logger.info(
-      `Project ${id} updated by ${actor} (${roles.join(', ') || 'platform arbiter'}): ${Object.keys(updatePayload).join(', ')}`
-    );
+    logger.info(`Project ${id} updated by ${actor} (${roles.join(', ') || 'platform arbiter'}): ${Object.keys(updatePayload).join(', ')}`);
     return res.json({ message: 'Project updated successfully', project: updated });
   } catch (err: any) {
     logger.error('Unexpected error updating project:', err);

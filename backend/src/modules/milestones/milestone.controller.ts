@@ -1,11 +1,13 @@
 import { Response } from 'express';
+import { supabase } from '../../config/supabase.js';
 import { logger } from '../../shared/utils/logger.js';
+import { sendServerError } from '../../shared/utils/errors.js';
 import {
   milestoneArraySchema,
   updateMilestoneStatusSchema,
   requestRevisionSchema,
 } from '../../shared/utils/validators.js';
-import { createNotification } from '../notifications/notification.service.js';
+import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 import {
   auditDenied,
@@ -14,7 +16,6 @@ import {
   ProjectParticipantsInfo,
   ProjectRole,
 } from '../../shared/utils/projectAccess.js';
-import { milestoneRepository } from '../../shared/repositories/index.js';
 
 export type MilestoneStatus = 'pending' | 'submitted' | 'in_revision' | 'approved' | 'disputed';
 
@@ -38,20 +39,20 @@ interface MilestoneContext {
   roles: ProjectRole[];
 }
 
-/** Loads a milestone plus its parent project's participants and the caller's roles on it in a single relational lookup (#363). */
+/** Loads a milestone plus its parent project's participants and the caller's roles on it. */
 async function loadMilestoneContext(milestoneId: string, actor: string): Promise<MilestoneContext | null> {
-  const loaded = await milestoneRepository.findByIdWithParticipants(milestoneId);
-  if (!loaded) return null;
+  const { data: milestone, error } = await supabase
+    .from('milestones')
+    .select('*')
+    .eq('id', milestoneId)
+    .maybeSingle();
 
-  const participants: ProjectParticipantsInfo = {
-    project: loaded.project,
-    clientAddress: loaded.clientAddress,
-    freelancerAddress: loaded.freelancerAddress,
-    arbiterAddress: loaded.arbiterAddress,
-    participantAddresses: loaded.participantAddresses,
-  };
+  if (error || !milestone) return null;
 
-  return { milestone: loaded.milestone, participants, roles: getProjectRoles(actor, participants) };
+  const participants = await getProjectParticipants(milestone.project_id);
+  if (!participants) return null;
+
+  return { milestone, participants, roles: getProjectRoles(actor, participants) };
 }
 
 function projectSummary(participants: ProjectParticipantsInfo) {
@@ -78,7 +79,13 @@ function remainingRevisions(milestone: any): number {
  * transitions cannot both succeed. Returns null when the row changed underneath us.
  */
 async function conditionalMilestoneUpdate(id: string, expectedStatus: string, payload: Record<string, any>) {
-  return milestoneRepository.updateConditional(id, expectedStatus, payload);
+  return supabase
+    .from('milestones')
+    .update(payload)
+    .eq('id', id)
+    .eq('status', expectedStatus)
+    .select('*')
+    .maybeSingle();
 }
 
 function getActor(req: AuthenticatedRequest, res: Response): string | null {
@@ -141,8 +148,7 @@ export const createMilestone = async (req: AuthenticatedRequest, res: Response):
     const { data, error } = await milestoneRepository.createMany(milestonesToInsert);
 
     if (error) {
-      logger.error('Error inserting milestones:', error);
-      return res.status(500).json({ error: 'Failed to create milestones', details: error });
+      return sendServerError(res, 'Failed to create milestones', error, error);
     }
 
     return res.status(201).json({ message: 'Milestones created successfully', milestones: data });
@@ -264,7 +270,7 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
             type: 'milestone_submitted',
             title: 'Milestone Submitted for Review',
             message: `Milestone '${updated.title}' for project '${projectTitle}' was submitted for review. Deliverable hash: ${deliverable_hash || 'Recorded'}.`,
-            link: `/projects?id=${updated.project_id}`,
+            link: buildProjectLink(updated.project_id),
           });
         } else if (status === 'in_revision' && freelancerAddress) {
           await createNotification({
@@ -274,7 +280,7 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
             type: 'revision_requested',
             title: 'Revision Requested on Milestone 🔄',
             message: `A revision was requested for milestone '${updated.title}'. Note: ${revision_note || 'Please review feedback.'}`,
-            link: `/projects?id=${updated.project_id}`,
+            link: buildProjectLink(updated.project_id),
           });
         } else if (status === 'approved' && freelancerAddress) {
           await createNotification({
@@ -284,7 +290,7 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
             type: 'milestone_approved',
             title: 'Milestone Approved! 💰',
             message: `Milestone '${updated.title}' for project '${projectTitle}' was approved and funds released!`,
-            link: `/projects?id=${updated.project_id}`,
+            link: buildProjectLink(updated.project_id),
           });
         }
       } catch (notifyErr) {
@@ -376,7 +382,7 @@ export const requestRevision = async (req: AuthenticatedRequest, res: Response):
         type: 'revision_requested',
         title: 'Revision Requested on Milestone 🔄',
         message: `A formal revision was requested for '${milestone.title}'. Revisions remaining: ${newRemaining}. Note: ${revision_note}`,
-        link: `/projects?id=${milestone.project_id}`,
+        link: buildProjectLink(milestone.project_id),
       }).catch((notifyErr) => logger.error('Error sending revision notification:', notifyErr));
     }
 
